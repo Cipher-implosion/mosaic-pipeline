@@ -14,6 +14,11 @@ mosaic.py's `[mosaic-event] key=value ...` stdout lines, a post-run summary
 from --stats-json, click-to-jump from alert rows, and a preview run
 (--max-seconds N, *_preview.mp4).
 
+BRIEF-BOX additions: a box prompt (「枠」 in the click-kind selector of ② and ③;
+1st click = corner A, 2nd click = corner B, normalised, < 4 px rejected). One box
+per section / re-prompt frame, combinable with points; passed to mosaic.py as
+--box X1,Y1,X2,Y2 and --reprompt FRAME:X1,Y1,X2,Y2.
+
 Coordinates: gr.Image's `select` event reports `evt.index = [x, y]` in the
 *natural* pixel size of the displayed image (the browser rescales the click by
 naturalWidth / displayed width and compensates for letter-boxing). We send the
@@ -46,8 +51,9 @@ WORK = HERE / "_app_work"          # extracted frames for the picker (scratch)
 LOG_TAIL_LINES = 200
 IS_WIN = os.name == "nt"
 
-POS, NEG = "対象", "対象じゃない"
+POS, NEG, BOX = "対象", "対象じゃない", "枠"
 POS_BGR, NEG_BGR = (0, 200, 0), (0, 0, 230)   # green = target, red = not target
+BOX_BGR = (0, 190, 255)                        # orange = box (outline / corner A)
 
 # running subprocess per browser session (local single-user app, but be tidy)
 RUNNING = {}
@@ -115,12 +121,33 @@ def imread(path):
     return bgr
 
 
-def draw_points(frame_path, points):
-    """Redraw numbered markers on the pristine frame. Returns an RGB array."""
+def draw_points(frame_path, points, box=None, corner=None):
+    """Redraw numbered markers (and the box / a pending box corner) on the
+    pristine frame. Returns an RGB array."""
     img = imread(frame_path)
     h, w = img.shape[:2]
     r = max(6, round(min(w, h) / 90))
     th = max(2, r // 3)
+    if box is not None:   # confirmed box: outline only (drawn under the points)
+        p1, p2 = (int(box[0]), int(box[1])), (int(box[2]), int(box[3]))
+        cv2.rectangle(img, p1, p2, (255, 255, 255), th + 2, cv2.LINE_AA)
+        cv2.rectangle(img, p1, p2, BOX_BGR, th, cv2.LINE_AA)
+        fs = r / 10
+        org = (p1[0] + th + 2, p1[1] + int(r * 1.8))
+        cv2.putText(img, "BOX", org, cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 0), th + 2, cv2.LINE_AA)
+        cv2.putText(img, "BOX", org, cv2.FONT_HERSHEY_SIMPLEX, fs, BOX_BGR, th, cv2.LINE_AA)
+    if corner is not None:   # box in progress: corner A only (crosshair + square + "A ?")
+        c = (int(corner[0]), int(corner[1]))
+        L = r * 3
+        for col, t in (((255, 255, 255), th + 2), (BOX_BGR, th)):
+            cv2.line(img, (c[0] - L, c[1]), (c[0] + L, c[1]), col, t, cv2.LINE_AA)
+            cv2.line(img, (c[0], c[1] - L), (c[0], c[1] + L), col, t, cv2.LINE_AA)
+        cv2.rectangle(img, (c[0] - r // 2, c[1] - r // 2), (c[0] + r // 2, c[1] + r // 2),
+                      BOX_BGR, -1, cv2.LINE_AA)
+        fs = r / 9
+        org = (c[0] + r + th + 2, c[1] - r)
+        cv2.putText(img, "A ?", org, cv2.FONT_HERSHEY_SIMPLEX, fs, (0, 0, 0), th + 2, cv2.LINE_AA)
+        cv2.putText(img, "A ?", org, cv2.FONT_HERSHEY_SIMPLEX, fs, BOX_BGR, th, cv2.LINE_AA)
     for i, (x, y, kind) in enumerate(points, 1):
         col = POS_BGR if kind == "pos" else NEG_BGR
         c = (int(round(x)), int(round(y)))
@@ -149,42 +176,139 @@ def click_to_video_xy(evt_index, img_size, frame_size):
 
 
 
-def points_text(points, frame=None):
-    head = f"開始フレーム {frame} に置いた点:\n" if frame is not None else ""
-    if not points:
-        return head + "（まだ点がありません。画像をクリックしてください）"
-    return head + "\n".join(f"{i}. {'対象' if k == 'pos' else '対象じゃない'}  x={x}, y={y}"
-                            for i, (x, y, k) in enumerate(points, 1))
+# ------------------------------------------------------------- box (2 clicks)
+# Per-section box state (gr.State): {"box": [x1,y1,x2,y2] | None,
+#   "corner": [x, y] | None   (corner A clicked, waiting for corner B),
+#   "hist": ["pt" | ["box", previous_box], ...]}   (undo history, oldest first)
+# The points list stays a plain [(x, y, "pos"|"neg"), ...]; "hist" records the
+# order of point additions and box confirmations so that 「1つ戻す」 undoes the
+# last operation (a box undo restores the box it replaced).
+MIN_BOX = 4   # px; a narrower / lower box is rejected
+BOX_WAIT = "枠：もう一方の角をクリック"
 
 
-def rp_points_text(points, frame, stored):
+def empty_bx(box=None, n_points=0):
+    """Fresh box state. With `box` / `n_points` (restoring a stored re-prompt), the
+    history is rebuilt as "box first, then the points" (the original order is not stored)."""
+    hist = ([["box", None]] if box is not None else []) + ["pt"] * int(n_points)
+    return {"box": [int(v) for v in box] if box is not None else None, "corner": None,
+            "hist": hist}
+
+
+def make_box(a, b):
+    """Normalise two corners to [x1, y1, x2, y2] with x1<x2, y1<y2; None if the
+    box is narrower or lower than MIN_BOX px."""
+    x1, x2 = sorted((int(a[0]), int(b[0])))
+    y1, y2 = sorted((int(a[1]), int(b[1])))
+    if x2 - x1 < MIN_BOX or y2 - y1 < MIN_BOX:
+        return None
+    return [x1, y1, x2, y2]
+
+
+def apply_click(points, bx, kind, x, y):
+    """One click at frame pixel (x, y). Returns (points, bx, note).
+    kind BOX: 1st click = corner A, 2nd click = corner B (confirms / replaces the box).
+    POS / NEG: add a point (a pending corner A is dropped)."""
+    bx = dict(bx or empty_bx())
+    hist = list(bx.get("hist") or [])
+    note = ""
+    if kind == BOX:
+        if bx.get("corner") is None:
+            bx["corner"] = [int(x), int(y)]
+            note = BOX_WAIT
+        else:
+            b = make_box(bx["corner"], (x, y))
+            if b is None:
+                note = (f"枠が小さすぎるので確定しませんでした（幅・高さとも {MIN_BOX}px 以上必要）。"
+                        "もう一方の角をもう一度クリックしてください（やめるときは「1つ戻す」）")
+            else:
+                hist.append(["box", bx.get("box")])
+                note = "枠を確定しました" + ("（前の枠を置き換えました）" if bx.get("box") else "")
+                bx["box"], bx["corner"] = b, None
+    else:
+        points = list(points) + [(int(x), int(y), "pos" if kind == POS else "neg")]
+        hist.append("pt")
+        bx["corner"] = None
+    bx["hist"] = hist
+    return points, bx, note
+
+
+def undo_prompt(points, bx):
+    """「1つ戻す」: cancel a pending corner A, else undo the last point / box."""
+    bx = dict(bx or empty_bx())
+    hist = list(bx.get("hist") or [])
+    points = list(points)
+    note = ""
+    if bx.get("corner") is not None:
+        bx["corner"] = None
+        note = "枠の途中の角を取り消しました"
+    elif hist:
+        op = hist.pop()
+        if op == "pt":
+            points = points[:-1]
+        else:
+            bx["box"] = op[1]
+            note = "枠を取り消しました" + ("（前の枠に戻しました）" if op[1] else "")
+    elif points:   # no history (should not happen) — behave like before
+        points = points[:-1]
+    bx["hist"] = hist
+    return points, bx, note
+
+
+def box_str(box):
+    return f"枠 ({box[0]},{box[1]})-({box[2]},{box[3]})"
+
+
+def _prompt_lines(points, bx, note=""):
+    bx = bx or {}
+    lines = [f"{i}. {'対象' if k == 'pos' else '対象じゃない'}  x={x}, y={y}"
+             for i, (x, y, k) in enumerate(points, 1)]
+    if bx.get("box") is not None:
+        lines.append(box_str(bx["box"]))
+    if bx.get("corner") is not None:
+        c = bx["corner"]
+        lines.append(f"（枠の途中: 角A ({c[0]},{c[1]})）— {BOX_WAIT}")
+    if not lines:
+        lines.append("（まだ点も枠もありません。画像をクリックしてください）")
+    if note and note != BOX_WAIT:
+        lines.append(f"※ {note}")
+    return "\n".join(lines)
+
+
+def points_text(points, frame=None, bx=None, note=""):
+    head = f"開始フレーム {frame} に置いた点・枠:\n" if frame is not None else ""
+    return head + _prompt_lines(points, bx, note)
+
+
+def rp_points_text(points, frame, stored, bx=None, note=""):
     if frame is None:
         return "（「このフレームを表示」かコマ送りでフレームを選んでください）"
-    tag = "登録済み — 点を変えたら「再指定として追加／更新」" if stored else "未登録"
-    head = f"フレーム {frame} の点（{tag}）:\n"
-    if not points:
-        return head + "（まだ点がありません。画像をクリックしてください）"
-    return head + "\n".join(f"{i}. {'対象' if k == 'pos' else '対象じゃない'}  x={x}, y={y}"
-                            for i, (x, y, k) in enumerate(points, 1))
+    tag = "登録済み — 点や枠を変えたら「再指定として追加／更新」" if stored else "未登録"
+    head = f"フレーム {frame} の点・枠（{tag}）:\n"
+    return head + _prompt_lines(points, bx, note)
+
+
+def prompt_summary(points, box=None):
+    """'+(x,y), −(x,y), 枠 (x1,y1)-(x2,y2)' for the stored re-prompt list / table."""
+    parts = [f"{'+' if k == 'pos' else '−'}({x},{y})" for x, y, k in points]
+    if box is not None:
+        parts.append(box_str(box))
+    return ", ".join(parts)
 
 
 def reprompts_text(reprompts, fps):
     if not reprompts:
         return "（再指定はまだありません）"
-    lines = []
-    for rp in reprompts:
-        pts = ", ".join(f"{'+' if k == 'pos' else '−'}({x},{y})" for x, y, k in rp["points"])
-        lines.append(f"フレーム {rp['frame']}（{rp['frame'] / fps:.2f} 秒）: {pts}")
-    return "\n".join(lines)
+    return "\n".join(f"フレーム {rp['frame']}（{rp['frame'] / fps:.2f} 秒）: "
+                     f"{prompt_summary(rp['points'], rp.get('box'))}" for rp in reprompts)
 
 
-RP_HEADERS = ["フレーム", "秒", "点"]
+RP_HEADERS = ["フレーム", "秒", "点・枠"]
 
 
 def reprompt_rows(reprompts, fps):
     """Rows for the stored re-prompt table (click a row = jump to that frame)."""
-    return [[rp["frame"], f"{rp['frame'] / fps:.2f}",
-             ", ".join(f"{'+' if k == 'pos' else '−'}({x},{y})" for x, y, k in rp["points"])]
+    return [[rp["frame"], f"{rp['frame'] / fps:.2f}", prompt_summary(rp["points"], rp.get("box"))]
             for rp in reprompts]
 
 
@@ -220,13 +344,31 @@ def stats_path_for(out_path):
     return WORK / f"{Path(out_path).stem}.stats.json"
 
 
+def _int_box(box, frame=None):
+    """[x1,y1,x2,y2] -> ints (validated: x2>x1, y2>y1), None stays None."""
+    if box is None:
+        return None
+    try:
+        b = [int(round(float(v))) for v in box]
+    except (TypeError, ValueError):
+        b = []
+    if len(b) != 4 or b[2] <= b[0] or b[3] <= b[1]:
+        where = "開始フレーム" if frame is None else f"フレーム {frame}"
+        raise ValueError(f"{where}の枠の座標が正しくありません: {box}")
+    return b
+
+
 def build_command(video_path, fps, start_seconds, points, reprompts, dilate, block,
                   detect_reacquire, max_seconds, nframes=None, python=None, hold_frames=0,
-                  mode=MODE_NEW, preview_seconds=None, start_frame=None, stats_json=True):
+                  mode=MODE_NEW, preview_seconds=None, start_frame=None, stats_json=True,
+                  box=None):
     """Return (argv, output_path, warnings). Pure function: no I/O.
 
     points:    [(x, y, "pos"|"neg"), ...] on the start frame
-    reprompts: [{"frame": int, "points": [(x, y, kind), ...]}, ...]
+    box:       [x1, y1, x2, y2] on the start frame or None  (-> --box)
+    reprompts: [{"frame": int, "points": [(x, y, kind), ...], "box": [x1,y1,x2,y2] | None}, ...]
+               (a box becomes --reprompt FRAME:x1,y1,x2,y2; mosaic.py merges it with
+               the same frame's point re-prompts)
     start_frame: start frame index (overrides start_seconds when given)
     mode:      MODE_NEW or MODE_FIX (input = a finished output; result *_fix.mp4)
     preview_seconds: "プレビュー実行" — process only the first N seconds
@@ -236,8 +378,9 @@ def build_command(video_path, fps, start_seconds, points, reprompts, dilate, blo
     warnings = []
     pos = [(x, y) for x, y, k in points if k == "pos"]
     neg = [(x, y) for x, y, k in points if k == "neg"]
-    if not pos:
-        raise ValueError("開始フレームに「対象」の点を 1 つ以上クリックしてください")
+    box = _int_box(box)
+    if not pos and box is None:
+        raise ValueError("開始フレームに「対象」の点か枠を 1 つ以上指定してください")
     start = int(start_frame) if start_frame is not None else frame_index(start_seconds, fps)
     preview = preview_seconds not in (None, "")
     if preview:
@@ -261,13 +404,19 @@ def build_command(video_path, fps, start_seconds, points, reprompts, dilate, blo
         argv += ["--point", f"{x},{y}"]
     for x, y in neg:
         argv += ["--neg-point", f"{x},{y}"]
+    if box is not None:
+        argv += ["--box", ",".join(str(v) for v in box)]
     for rp in reprompts:
         f = int(rp["frame"])
+        rbox = _int_box(rp.get("box"), f)
         if limit is not None and f >= limit:
-            warnings.append(f"フレーム {f} の再指定は処理範囲外なので使いません")
+            what = "再指定（点・枠）" if rbox is not None else "再指定"
+            warnings.append(f"フレーム {f} の{what}は処理範囲外なので使いません")
             continue
         for x, y, k in rp["points"]:
             argv += ["--reprompt", f"{f}:{x},{y}" if k == "pos" else f"{f}:neg:{x},{y}"]
+        if rbox is not None:
+            argv += ["--reprompt", f"{f}:" + ",".join(str(v) for v in rbox)]
     argv += ["--dilate", str(int(dilate)), "--block", str(int(block))]
     if detect_reacquire:
         argv.append("--detect-reacquire")
@@ -564,9 +713,14 @@ def clamp_frame(info, idx):
     return max(0, min(idx, info["nframes"] - 1))
 
 
-def load_frame(info, idx, name, points, video=None):
-    """Extract frame `idx` (clamped) of the input (or `video`) and draw `points`.
-    Returns (idx, frame_path, rgb_image, label_markdown)."""
+def draw_prompt(frame_path, points, bx):
+    bx = bx or {}
+    return draw_points(frame_path, points, bx.get("box"), bx.get("corner"))
+
+
+def load_frame(info, idx, name, points, video=None, bx=None):
+    """Extract frame `idx` (clamped) of the input (or `video`) and draw `points`
+    (+ the box state `bx`). Returns (idx, frame_path, rgb_image, label_markdown)."""
     if not info:
         raise gr.Error("先に動画を読み込んでください")
     idx = clamp_frame(info, idx)
@@ -576,7 +730,7 @@ def load_frame(info, idx, name, points, video=None):
         raise gr.Error(f"フレーム {idx} を取り出せませんでした: {e}")
     label = (f"**フレーム {idx}** ／ 最後 {info['nframes'] - 1}"
              f"（{idx / info['fps']:.3f} 秒）")
-    return idx, str(fp), draw_points(fp, points), label
+    return idx, str(fp), draw_prompt(fp, points, bx), label
 
 
 def video_info(path):
@@ -632,6 +786,7 @@ def build_ui():
         info = gr.State(None)
         start_fp, start_pts, start_idx = gr.State(None), gr.State([]), gr.State(0)
         rp_fp, rp_frame, rp_pts, reprompts = gr.State(None), gr.State(None), gr.State([]), gr.State([])
+        start_bx, rp_bx = gr.State(empty_bx()), gr.State(empty_bx())   # box (2-click) state
         last_out, events_st = gr.State(None), gr.State([])
 
         gr.Markdown("# 動画モザイク\n動画を読み込み、モザイクをかけたい対象を画像上でクリックして指定します。"
@@ -650,13 +805,15 @@ def build_ui():
         start_label = gr.Markdown("")
         with gr.Row():
             with gr.Column(scale=3):
-                start_img = gr.Image(label="クリックして点を追加", interactive=False,
+                start_img = gr.Image(label="クリックして点・枠を追加", interactive=False,
                                      type="numpy", format="png", show_download_button=False,
                                      show_fullscreen_button=False)
             with gr.Column(scale=1):
-                start_kind = gr.Radio([POS, NEG], value=POS, label="クリックで追加する点の種類")
-                gr.Markdown("緑の点 = 対象、赤の × = 対象じゃない（例: 隣の人）")
-                start_list = gr.Textbox(label="点の一覧", lines=6, interactive=False,
+                start_kind = gr.Radio([POS, NEG, BOX], value=POS, label="クリックで追加するもの")
+                gr.Markdown("緑の点 = 対象、赤の × = 対象じゃない（例: 隣の人）。"
+                            "**枠** = 対象を囲む四角（1回目で角、2回目で反対の角をクリック。オレンジの線）。"
+                            "点と枠は一緒に使えます")
+                start_list = gr.Textbox(label="点・枠の一覧", lines=6, interactive=False,
                                         value=points_text([], 0))
                 with gr.Row():
                     start_undo = gr.Button("1つ戻す")
@@ -674,16 +831,17 @@ def build_ui():
             rp_label = gr.Markdown("")
             with gr.Row():
                 with gr.Column(scale=3):
-                    rp_img = gr.Image(label="クリックして点を追加", interactive=False, type="numpy",
+                    rp_img = gr.Image(label="クリックして点・枠を追加", interactive=False, type="numpy",
                                       format="png", show_download_button=False,
                                       show_fullscreen_button=False)
                 with gr.Column(scale=1):
-                    rp_kind = gr.Radio([POS, NEG], value=POS, label="点の種類")
-                    rp_list = gr.Textbox(label="このフレームの点", lines=4, interactive=False,
+                    rp_kind = gr.Radio([POS, NEG, BOX], value=POS, label="クリックで追加するもの")
+                    rp_list = gr.Textbox(label="このフレームの点・枠", lines=4, interactive=False,
                                          value=rp_points_text([], None, False))
                     with gr.Row():
                         rp_undo = gr.Button("1つ戻す")
-                        rp_add = gr.Button("再指定として追加／更新", variant="primary")
+                        rp_clr_cur = gr.Button("このフレームの点・枠を消す")
+                    rp_add = gr.Button("再指定として追加／更新", variant="primary")
                     rp_del = gr.Button("このフレームの再指定を削除")
                     rp_stored = gr.Dataframe(value=[], headers=RP_HEADERS, label="登録済みの再指定（行をクリックでそのフレームへ）",
                                              interactive=False, wrap=True)
@@ -737,6 +895,7 @@ def build_ui():
                 start_slider: gr.update(maximum=maxs, value=0, step=step),
                 start_fp: str(fp) if fp else None, start_idx: 0,
                 start_img: draw_points(fp, []) if fp else None, start_pts: [],
+                start_bx: empty_bx(), rp_bx: empty_bx(),
                 start_list: points_text([], 0), st_num: 0,
                 start_label: f"**フレーム 0** ／ 最後 {inf['nframes'] - 1}（0.000 秒）" if inf else "",
                 rp_slider: gr.update(maximum=maxs, value=min(maxs, 1.0), step=step), rp_num: 0,
@@ -778,71 +937,91 @@ def build_ui():
             return d
 
         # -- start frame
-        def start_goto(inf, idx, points):
-            idx, fp, img, label = load_frame(inf, idx, "start", points)
+        def start_goto(inf, idx, points, bx=None):
+            idx, fp, img, label = load_frame(inf, idx, "start", points, bx=bx)
             return {start_idx: idx, start_fp: fp, start_img: img, start_label: label,
                     start_slider: _sec(idx, inf["fps"]), st_num: idx,
-                    start_list: points_text(points, idx)}
+                    start_list: points_text(points, idx, bx)}
 
         st_outs = [start_idx, start_fp, start_img, start_label, start_slider, st_num, start_list]
 
-        def on_click(frame_path, points, kind, inf, evt: gr.SelectData):
+        def on_click(frame_path, points, bx, kind, inf, evt: gr.SelectData):
+            """Click -> (points, bx, note). Same coordinate mapping / clamping for
+            points and box corners."""
             if not frame_path or not inf:
                 raise gr.Error("先にフレームを表示してください")
             img = imread(frame_path)
             h, w = img.shape[:2]
             x, y = click_to_video_xy(evt.index, (w, h), (inf["width"], inf["height"]))
-            return points + [(x, y, "pos" if kind == POS else "neg")]
+            points, bx, note = apply_click(points, bx, kind, x, y)
+            if note.startswith("枠が小さすぎる"):
+                gr.Warning(note)
+            return points, bx, note
 
-        def start_click(frame_path, points, kind, inf, idx, evt: gr.SelectData):
-            points = on_click(frame_path, points, kind, inf, evt)
-            return points, draw_points(frame_path, points), points_text(points, idx)
+        def start_click(frame_path, points, bx, kind, inf, idx, evt: gr.SelectData):
+            points, bx, note = on_click(frame_path, points, bx, kind, inf, evt)
+            return points, bx, draw_prompt(frame_path, points, bx), points_text(points, idx, bx, note)
 
-        def start_undo_f(frame_path, points, idx):
-            points = points[:-1]
-            return points, (draw_points(frame_path, points) if frame_path else None), points_text(points, idx)
+        def start_undo_f(frame_path, points, bx, idx):
+            points, bx, note = undo_prompt(points, bx)
+            return (points, bx, (draw_prompt(frame_path, points, bx) if frame_path else None),
+                    points_text(points, idx, bx, note))
 
         def start_clear_f(frame_path, idx):
-            return [], (draw_points(frame_path, []) if frame_path else None), points_text([], idx)
+            return ([], empty_bx(), (draw_points(frame_path, []) if frame_path else None),
+                    points_text([], idx))
 
         # -- re-prompt frame
         def rp_goto(inf, idx, rps):
             idx = clamp_frame(inf, idx) if inf else 0
             stored = next((r for r in rps if r["frame"] == idx), None)
             pts = list(stored["points"]) if stored else []
-            idx, fp, img, label = load_frame(inf, idx, "reprompt", pts)
+            bx = empty_bx(stored.get("box"), len(pts)) if stored else empty_bx()
+            idx, fp, img, label = load_frame(inf, idx, "reprompt", pts, bx=bx)
             return {rp_frame: idx, rp_fp: fp, rp_img: img, rp_label: label,
-                    rp_slider: _sec(idx, inf["fps"]), rp_num: idx, rp_pts: pts,
-                    rp_list: rp_points_text(pts, idx, stored is not None)}
+                    rp_slider: _sec(idx, inf["fps"]), rp_num: idx, rp_pts: pts, rp_bx: bx,
+                    rp_list: rp_points_text(pts, idx, stored is not None, bx)}
 
-        rp_outs = [rp_frame, rp_fp, rp_img, rp_label, rp_slider, rp_num, rp_pts, rp_list]
+        rp_outs = [rp_frame, rp_fp, rp_img, rp_label, rp_slider, rp_num, rp_pts, rp_bx, rp_list]
 
-        def rp_click(frame_path, points, kind, inf, idx, rps, evt: gr.SelectData):
-            points = on_click(frame_path, points, kind, inf, evt)
+        def rp_click(frame_path, points, bx, kind, inf, idx, rps, evt: gr.SelectData):
+            points, bx, note = on_click(frame_path, points, bx, kind, inf, evt)
             stored = any(r["frame"] == idx for r in rps)
-            return points, draw_points(frame_path, points), rp_points_text(points, idx, stored)
+            return (points, bx, draw_prompt(frame_path, points, bx),
+                    rp_points_text(points, idx, stored, bx, note))
 
-        def rp_undo_f(frame_path, points, idx, rps):
-            points = points[:-1]
+        def rp_undo_f(frame_path, points, bx, idx, rps):
+            points, bx, note = undo_prompt(points, bx)
             stored = any(r["frame"] == idx for r in rps)
-            return (points, draw_points(frame_path, points) if frame_path else None,
-                    rp_points_text(points, idx, stored))
+            return (points, bx, draw_prompt(frame_path, points, bx) if frame_path else None,
+                    rp_points_text(points, idx, stored, bx, note))
 
-        def rp_add_f(inf, idx, points, rps):
+        def rp_clr_cur_f(frame_path, idx, rps):
+            stored = any(r["frame"] == idx for r in rps)
+            return ([], empty_bx(), draw_points(frame_path, []) if frame_path else None,
+                    rp_points_text([], idx, stored))
+
+        def rp_add_f(inf, idx, points, bx, rps):
             if not inf or idx is None:
                 raise gr.Error("先に「このフレームを表示」かコマ送りでフレームを選んでください")
-            if not any(k == "pos" for _, _, k in points):
-                raise gr.Error("「対象」の点を 1 つ以上クリックしてください")
+            box = (bx or {}).get("box")
+            if not any(k == "pos" for _, _, k in points) and box is None:
+                raise gr.Error("「対象」の点か枠を 1 つ以上指定してください")
             rps = sorted([r for r in rps if r["frame"] != idx] +
-                         [{"frame": int(idx), "points": list(points)}], key=lambda r: r["frame"])
-            gr.Info(f"フレーム {idx} を再指定として登録しました")
-            return rps, reprompt_rows(rps, inf["fps"]), rp_points_text(points, idx, True)
+                         [{"frame": int(idx), "points": list(points),
+                           "box": list(box) if box is not None else None}],
+                         key=lambda r: r["frame"])
+            msg = f"フレーム {idx} を再指定として登録しました"
+            if (bx or {}).get("corner") is not None:
+                msg += "（枠の途中の角は登録していません）"
+            gr.Info(msg)
+            return rps, reprompt_rows(rps, inf["fps"]), rp_points_text(points, idx, True, bx)
 
-        def rp_del_f(inf, idx, points, rps):
+        def rp_del_f(inf, idx, points, bx, rps):
             if idx is None or not any(r["frame"] == idx for r in rps):
                 raise gr.Error("このフレームには再指定が登録されていません")
             rps = [r for r in rps if r["frame"] != idx]
-            return rps, reprompt_rows(rps, inf["fps"]), rp_points_text(points, idx, False)
+            return rps, reprompt_rows(rps, inf["fps"]), rp_points_text(points, idx, False, bx)
 
         def rp_clear_f():
             return [], [], gr.update()
@@ -875,7 +1054,7 @@ def build_ui():
             return jump_to(inf, idx, rps, out)
 
         # -- run
-        def run_impl(preview, inf, md, sidx, points, rps, dil, blk, rq, mx, hd, pvs, request):
+        def run_impl(preview, inf, md, sidx, points, bx, rps, dil, blk, rq, mx, hd, pvs, request):
             def ui(log, status, pct, video=None, running=True, events=(), extra=None):
                 events = list(events)
                 rows = event_rows(events)
@@ -900,7 +1079,8 @@ def build_ui():
                 argv, out, warns = build_command(
                     inf["path"], inf["fps"], None, points, rps, dil, blk, rq, mx,
                     nframes=inf["nframes"], hold_frames=hd, mode=md,
-                    preview_seconds=(pvs or 30) if preview else None, start_frame=sidx)
+                    preview_seconds=(pvs or 30) if preview else None, start_frame=sidx,
+                    box=(bx or {}).get("box"))
             except ValueError as e:
                 raise gr.Error(str(e))
             for w in warns:
@@ -933,35 +1113,39 @@ def build_ui():
 
         run_outs = [log_box, status_md, prog, video_out, run_btn, prev_btn, stop_btn, alerts_df,
                     banner, summary_md, events_st, last_out, fix_btn]
-        run_ins = [info, mode, start_idx, start_pts, reprompts, dilate, block, reacq, max_s, hold, prev_s]
+        run_ins = [info, mode, start_idx, start_pts, start_bx, reprompts, dilate, block, reacq, max_s, hold, prev_s]
 
-        def on_run(inf, md, sidx, points, rps, dil, blk, rq, mx, hd, pvs, request: gr.Request = None):
-            yield from run_impl(False, inf, md, sidx, points, rps, dil, blk, rq, mx, hd, pvs, request)
+        def on_run(inf, md, sidx, points, bx, rps, dil, blk, rq, mx, hd, pvs,
+                   request: gr.Request = None):
+            yield from run_impl(False, inf, md, sidx, points, bx, rps, dil, blk, rq, mx, hd, pvs, request)
 
-        def on_preview(inf, md, sidx, points, rps, dil, blk, rq, mx, hd, pvs, request: gr.Request = None):
-            yield from run_impl(True, inf, md, sidx, points, rps, dil, blk, rq, mx, hd, pvs, request)
+        def on_preview(inf, md, sidx, points, bx, rps, dil, blk, rq, mx, hd, pvs,
+                       request: gr.Request = None):
+            yield from run_impl(True, inf, md, sidx, points, bx, rps, dil, blk, rq, mx, hd, pvs, request)
 
         # ------------------------------------------------------------ events
         load_outs = [info, info_md, start_slider, start_fp, start_idx, start_img, start_pts,
                      start_list, st_num, start_label, rp_slider, rp_num, rp_fp, rp_img, rp_frame,
                      rp_pts, rp_label, rp_list, reprompts, rp_stored, out_md, video_out,
-                     result_frame, alerts_df, banner, summary_md, events_st]
+                     result_frame, alerts_df, banner, summary_md, events_st, start_bx, rp_bx]
         video_in.upload(on_upload, [video_in, mode], load_outs)
         video_in.clear(lambda md: load_path(None, md), mode, load_outs)
         mode.change(on_mode, [info, mode], out_md)
         fix_btn.click(on_load_result, last_out, load_outs + [mode, video_in, last_out])
 
-        start_slider.release(lambda inf, s, p: start_goto(inf, frame_index(s, inf["fps"]) if inf else 0, p),
-                             [info, start_slider, start_pts], st_outs)
+        start_slider.release(
+            lambda inf, s, p, bx: start_goto(inf, frame_index(s, inf["fps"]) if inf else 0, p, bx),
+            [info, start_slider, start_pts, start_bx], st_outs)
         for d, b in st_btns:
-            b.click(lambda inf, cur, p, d=d: start_goto(inf, (cur or 0) + d, p),
-                    [info, start_idx, start_pts], st_outs)
-        st_jump.click(start_goto, [info, st_num, start_pts], st_outs)
-        st_num.submit(start_goto, [info, st_num, start_pts], st_outs)
-        start_img.select(start_click, [start_fp, start_pts, start_kind, info, start_idx],
-                         [start_pts, start_img, start_list])
-        start_undo.click(start_undo_f, [start_fp, start_pts, start_idx], [start_pts, start_img, start_list])
-        start_clear.click(start_clear_f, [start_fp, start_idx], [start_pts, start_img, start_list])
+            b.click(lambda inf, cur, p, bx, d=d: start_goto(inf, (cur or 0) + d, p, bx),
+                    [info, start_idx, start_pts, start_bx], st_outs)
+        st_jump.click(start_goto, [info, st_num, start_pts, start_bx], st_outs)
+        st_num.submit(start_goto, [info, st_num, start_pts, start_bx], st_outs)
+        st_click_outs = [start_pts, start_bx, start_img, start_list]
+        start_img.select(start_click, [start_fp, start_pts, start_bx, start_kind, info, start_idx],
+                         st_click_outs)
+        start_undo.click(start_undo_f, [start_fp, start_pts, start_bx, start_idx], st_click_outs)
+        start_clear.click(start_clear_f, [start_fp, start_idx], st_click_outs)
 
         rp_show.click(lambda inf, s, r: rp_goto(inf, frame_index(s, inf["fps"]) if inf else 0, r),
                       [info, rp_slider, reprompts], rp_outs)
@@ -972,11 +1156,15 @@ def build_ui():
                     [info, rp_frame, reprompts], rp_outs)
         rp_jump.click(rp_goto, [info, rp_num, reprompts], rp_outs)
         rp_num.submit(rp_goto, [info, rp_num, reprompts], rp_outs)
-        rp_img.select(rp_click, [rp_fp, rp_pts, rp_kind, info, rp_frame, reprompts],
-                      [rp_pts, rp_img, rp_list])
-        rp_undo.click(rp_undo_f, [rp_fp, rp_pts, rp_frame, reprompts], [rp_pts, rp_img, rp_list])
-        rp_add.click(rp_add_f, [info, rp_frame, rp_pts, reprompts], [reprompts, rp_stored, rp_list])
-        rp_del.click(rp_del_f, [info, rp_frame, rp_pts, reprompts], [reprompts, rp_stored, rp_list])
+        rp_click_outs = [rp_pts, rp_bx, rp_img, rp_list]
+        rp_img.select(rp_click, [rp_fp, rp_pts, rp_bx, rp_kind, info, rp_frame, reprompts],
+                      rp_click_outs)
+        rp_undo.click(rp_undo_f, [rp_fp, rp_pts, rp_bx, rp_frame, reprompts], rp_click_outs)
+        rp_clr_cur.click(rp_clr_cur_f, [rp_fp, rp_frame, reprompts], rp_click_outs)
+        rp_add.click(rp_add_f, [info, rp_frame, rp_pts, rp_bx, reprompts],
+                     [reprompts, rp_stored, rp_list])
+        rp_del.click(rp_del_f, [info, rp_frame, rp_pts, rp_bx, reprompts],
+                     [reprompts, rp_stored, rp_list])
         rp_clear.click(rp_clear_f, None, [reprompts, rp_stored, rp_list])
         jump_outs = rp_outs + [rp_acc, result_frame]
         rp_stored.select(on_alert_select, [info, reprompts, last_out], jump_outs)
